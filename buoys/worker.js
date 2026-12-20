@@ -40,7 +40,12 @@ function formatInfluxLine(measurement, environment, record, fields) {
     }
     return `${escapeKey(fields[index])}=${val}`;
   }).filter(part => part !== "");
-  if (!parts.length) throw new Error("No values in record");
+  if (!parts.length) {
+    if (record.vals.length && record.vals.every((val, index) => val === "NAN" && fields[index])) {
+      return null;
+    }
+    throw new Error("No values in record");
+  }
   const tagString = Object.entries(tags)
     .filter(([, value]) => value !== null && value !== undefined && value !== "")
     .map(([key, value]) => `${escapeKey(key)}=${escapeKey(value)}`)
@@ -64,8 +69,10 @@ function parseCRMessage(body) {
     const environment = csiData.head.environment;
     const measurement = environment.table_name;
     const fields = csiData.head.fields.map(field => field.name);
-    const lines = csiData.data.map(record => formatInfluxLine(measurement, environment, record, fields)).join("\n");
-    return lines;
+    if (!csiData.data.length) throw new Error("No records in payload");
+    const records = csiData.data.map(record => formatInfluxLine(measurement, environment, record, fields));
+    const lines = records.filter(record => record !== null);
+    return { lines: lines.join("\n"), omitted: records.length - lines.length };
 }
 
 export default {
@@ -79,19 +86,24 @@ export default {
     }
     try {
       const body = await request.text();
-      const line = parseCRMessage(body);
-      const result = await fetch(influxUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Token ${env.INFLUX_WRITE}`,
-          "Content-Type": "text/plain"
-        },
-        body: line
-      });
-      if (!result.ok) {
-        return new Response("Failed to write to InfluxDB", { status: 500 });
+      const { lines, omitted } = parseCRMessage(body);
+      if (lines) {
+        const result = await fetch(influxUrl, {
+          method: "POST",
+          headers: {
+            "Authorization": `Token ${env.INFLUX_WRITE}`,
+            "Content-Type": "text/plain"
+          },
+          body: lines
+        });
+        if (!result.ok) {
+          return new Response("Failed to write to InfluxDB", { status: 500 });
+        }
       }
-      return new Response("Ok", { status: 200 });
+      if (omitted) {
+        console.warn(`Omitted ${omitted} record(s) containing only NAN values.`);
+      }
+      return new Response(omitted ? `Ok; omitted ${omitted} NAN-only record(s)` : "Ok", { status: 200 });
     } catch (err) {
       console.error("Error processing request:", err);
       return new Response("Bad Request", { status: 400 });

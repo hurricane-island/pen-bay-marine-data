@@ -1,0 +1,248 @@
+StationName = $STATION_NAME ' No quotes!
+Const INFLUX_CLIENT_ID = "$CLIENT_ID" ' Shared secret for the CSIJSON-to-Influx worker
+Const INFLUX_SERVER_URL As String = "https://cr-to-influx.hurricane-island.workers.dev"
+Const HTTP_POST_TIMEOUT As Long = 1000 ' x 0.01s
+
+Dim Message As String * 516 = ""
+
+DataTable(EventLog, True, 50)
+  DataTime(1)
+  Sample(1, Message, String)
+EndTable
+
+Sub LogEvent(EventMessage As String * 516)
+  SemaphoreGet(2)
+  Message = EventMessage
+  CallTable EventLog
+  SemaphoreRelease(2)
+EndSub
+
+Const PI As Float = 3.14159265358979
+Dim DistanceOffStation As Float = NAN: Units DistanceOffStation = m
+Function Haversine(Lat As Float, Lon As Float) As Float
+  Dim Lat2 As Float = $LATITUDE ' expected latitude
+  Dim Lon2 As Float = $LONGITUDE ' expected longitude
+  Dim RadLat As Float
+  Dim RadLat2 As Float
+  Dim dLat As Float
+  Dim dLon As Float
+  Dim a As Float
+
+  RadLat = Lat * PI / 180
+  RadLat2 = Lat2 * PI / 180
+  dLat = RadLat2 - RadLat
+  dLon = Lon2 * PI / 180
+  dLon -= Lon * PI / 180
+  a = Sin(dLat / 2) * Sin(dLat / 2) + Cos(RadLat) * Cos(RadLat2) * Sin(dLon / 2) * Sin(dLon / 2)
+  Haversine = 2 * Atn(Sqr(a) / Sqr(1 - a)) * 6371000.0 ' Earth's radius in meters
+EndFunction
+
+Const LOW_BATTERY_SHUTDOWN_V = 12.75
+Const LOW_BATTERY_RECOVERY_V = 13.0
+Const CURRENT_ZERO_mV As Long = 1250 ' Factory calibrated: Remove fuse and power Ai1 from charging input, measure sensor output in mV
+
+Const FILTER_FREQUENCY As Long = 4000 ' Set to 50 or 60 for situations with AC noise, otherwise 4000Hz provides quickest processing
+
+Dim BatteryVoltage As Float: Units BatteryVoltage = Volts
+Dim Pressure_mH2O As Float: Units Pressure_mH2O = mH2O
+Const PRESSURE_READINGS As Long = 7 ' Number of measurements to take
+Dim Current_mA As Float: Units Current_mA = mA
+Dim InternalTemperature As Float: Units InternalTemperature = °C
+Dim InternalHumidity As Float: Units InternalHumidity = %
+Function ReadPressure As Float
+  Dim Readings(PRESSURE_READINGS) As Float
+
+  ' Convert mV to meters of water relative to standard atmospheric pressure.
+  VoltSe(Readings(), PRESSURE_READINGS, mv2500, -3, True, 2000, 50, 0.725 * 0.0101972, (-262.5 - 1013.25) * 0.0101972)
+  SortSpa(Readings(), PRESSURE_READINGS, Readings())
+  ReadPressure = Readings(Ceiling(PRESSURE_READINGS/2))
+EndFunction
+
+Dim CommsPowerOnStatus As Boolean = False ' the cell power window can also affect the modem
+
+Function PostTable(TableName As String * 24) As Long
+  Dim Response As String * 256
+  Dim Header As String * 256
+  Dim Result As Long
+
+  Response = ""
+  Header = "X-TTN-Secret: " + INFLUX_CLIENT_ID
+  ' Streaming requires a constant table name for each HTTPPost instruction.
+  Select Case TableName
+    Case "Environment"
+      Result = HTTPPost(INFLUX_SERVER_URL, "Environment", Response, Header, 0, 0, Sec, 33, HTTP_POST_TIMEOUT)
+    Case "SystemStatus"
+      Result = HTTPPost(INFLUX_SERVER_URL, "SystemStatus", Response, Header, 0, 0, Sec, 33, HTTP_POST_TIMEOUT)
+    Case "GPSStatus"
+      Result = HTTPPost(INFLUX_SERVER_URL, "GPSStatus", Response, Header, 0, 0, Sec, 33, HTTP_POST_TIMEOUT)
+    Case Else
+      Call LogEvent("HTTPPost unsupported table: " + TableName)
+      Return(0)
+  EndSelect
+  If Result = 0 Then Call LogEvent("HTTPPost " + TableName + " failed: " + Response)
+  Return(Result)
+EndFunction
+
+Sub Communications
+  Dim HttpPostEnvironmentResult As Long
+  Dim HttpPostSystemResult As Long
+  Dim HttpPostGPSResult As Long
+
+  If CommsPowerOnStatus AND BatteryVoltage < LOW_BATTERY_SHUTDOWN_V Then
+    CommsPowerOnStatus = False
+    IPNetPower(5, 0, 0)
+    Call LogEvent("Low battery, modem off. " + BatteryVoltage + "V")
+  ElseIf NOT(CommsPowerOnStatus) AND BatteryVoltage >= LOW_BATTERY_RECOVERY_V Then
+    CommsPowerOnStatus = True
+    IPNetPower(5, 1, 0)
+    Call LogEvent("Battery recovered, modem on. " + BatteryVoltage + "V")
+  EndIf
+
+  If CommsPowerOnStatus Then
+    HttpPostEnvironmentResult = PostTable("Environment")
+    HttpPostSystemResult = PostTable("SystemStatus")
+    HttpPostGPSResult = PostTable("GPSStatus")
+  EndIf
+EndSub
+
+
+Dim Latitude As Float = NAN: Units Latitude = Decimal Degrees (N=+,S=-)
+Dim Longitude As Float = NAN: Units Longitude = Decimal Degrees (E=+,W=-)
+Dim GPSSatellitesInView As Long: Units GPSSatellitesInView = GPS Satellites visible
+Const GPSSatellitesRequired As Long = 4
+Const GPS_MAX_ATTEMPTS As Long = 180 ' One attempt per second, plus processing delays
+Const GPS_MAX_SENTENCE_AGE As Long = 5
+
+DataTable(Environment, True, 3000)
+  Sample(1, Pressure_mH2O, IEEE4)
+EndTable
+
+DataTable(SystemStatus, True, 3000)
+  Sample(1, BatteryVoltage, FP2)
+  Sample(1, InternalTemperature, FP2)
+  Sample(1, InternalHumidity, FP2)
+  Sample(1, Current_mA, IEEE4)
+EndTable
+
+DataTable(GPSStatus, True, 3000)
+  Sample(1, Latitude, IEEE4)
+  Sample(1, Longitude, IEEE4)
+  Sample(1, GPSSatellitesInView, IEEE4)
+  Sample(1, DistanceOffStation, IEEE4)
+EndTable
+
+Sub ReadGPS
+  Dim GPSData(15) As Float
+  Dim GPSNMEAStrings(2) As String * 128
+  Dim GPSAttempt As Long
+  Dim GPSFixFound As Boolean
+
+  SemaphoreGet(1)
+  SWVX(Vx2, 1, 1)
+  GPSSatellitesInView = 0
+  GPSFixFound = False
+  GPSAttempt = 0
+  Do
+    Delay(0, 1, Sec)
+    GPSAttempt += 1
+    ' GPS() requires GPRMC and GPGGA at 1 Hz and disables low-power idle mode.
+    GPS(GPSData(), ComC2_Rx, 0, -1, -1, GPSNMEAStrings(), 9600)
+
+    If GPSData(8) > 0 AND GPSData(9) >= GPSSatellitesRequired AND GPSData(12) >= 0 AND GPSData(12) < GPS_MAX_SENTENCE_AGE AND GPSData(12) < GPSAttempt AND GPSData(1) <> NAN AND GPSData(2) <> NAN AND GPSData(3) <> NAN AND GPSData(4) <> NAN Then
+      If GPSData(1) < 0 Then
+        Latitude = GPSData(1) - Abs(GPSData(2)) / 60
+      Else
+        Latitude = GPSData(1) + Abs(GPSData(2)) / 60
+      EndIf
+      If GPSData(3) < 0 Then
+        Longitude = GPSData(3) - Abs(GPSData(4)) / 60
+      Else
+        Longitude = GPSData(3) + Abs(GPSData(4)) / 60
+      EndIf
+      GPSSatellitesInView = GPSData(9)
+      DistanceOffStation = Haversine(Latitude, Longitude)
+      GPSFixFound = True
+    EndIf
+  Loop Until GPSFixFound OR GPSAttempt >= GPS_MAX_ATTEMPTS
+  If NOT GPSFixFound Then
+    Latitude = NAN
+    Longitude = NAN
+    DistanceOffStation = NAN
+  EndIf
+  SWVX(Vx2, 0, 1)
+  SemaphoreRelease(1)
+EndSub
+
+
+Sub Initialization
+  SWVX(Vx2, 0, 1) ' Start with GPS and internal sensor power off
+  Call LogEvent("Program restart")
+  SetSetting("CellEnabled", True)
+  SetSetting("CellAPN", "so01.VZWSTATIC")
+  SetSetting("CellPwrStartTime", 1440)
+  SetSetting("CellPwrDuration", 10)
+  SetSetting("CellPwrRepeat", 1440) ' always on
+  SetSetting("CellBillingDay", 1)
+  SetSetting("CellKeepAlive", "www.google.com")
+  SetSetting("CellKeepAliveTime", 30)
+  Battery(BatteryVoltage)
+  If BatteryVoltage >= LOW_BATTERY_RECOVERY_V Then CommsPowerOnStatus = True
+  IPNetPower(5, CommsPowerOnStatus, 0)
+EndSub
+
+
+Sub SystemCheck
+  Dim UncorrectedHumidity As Float
+
+  PanelTemp(InternalTemperature, FILTER_FREQUENCY) ' analog errors
+  Battery(BatteryVoltage)
+
+  SemaphoreGet(1)
+  SWVX(Vx2, 1, 0)
+  VoltSe(UncorrectedHumidity, 1, mV2500, 6, True, 50000, FILTER_FREQUENCY, 1/(3300*0.0052), -0.1515/0.0052)
+  SWVX(Vx2, 0, 0)
+  InternalHumidity = UncorrectedHumidity/(1.0546-0.00216*InternalTemperature)
+
+  SWVX(Vx2, 1, 1)
+  Delay(0, 500, mSec) ' Allow the current sensor to settle after power-up
+  VoltSe(Current_mA, 1, mv2500, 5, True, 0, FILTER_FREQUENCY, 5.0, -CURRENT_ZERO_mV * 5.0)
+  SWVX(Vx2, 0, 1)
+  SemaphoreRelease(1)
+EndSub
+
+Sub ReadEnvironment
+  SemaphoreGet(1)
+  SWVX(Vx2, 1, 1)
+  Pressure_mH2O = ReadPressure()
+  SWVX(Vx2, 0, 1)
+  SemaphoreRelease(1)
+EndSub
+
+BeginProg
+  Call Initialization
+
+  Scan(60, Min, 0, 0)
+    Call ReadEnvironment
+    CallTable Environment
+  NextScan
+
+  SlowSequence
+    Scan(10, Min, 0, 0)
+      Call SystemCheck
+      CallTable SystemStatus
+    NextScan
+  EndSequence
+
+  SlowSequence
+    Scan(60, Min, 0, 0)
+      Call ReadGPS
+      CallTable GPSStatus
+    NextScan
+  EndSequence
+
+  SlowSequence
+    Scan(1, Min, 0, 0)
+      Call Communications
+    NextScan
+  EndSequence
+EndProg
