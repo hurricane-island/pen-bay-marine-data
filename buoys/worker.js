@@ -19,22 +19,33 @@ function timingSafeEqual(a, b) {
   return result === 0;
 }
 
-// Still need to handle "NAN" values in the InfluxDB line protocol, and
-// tags
-function formatInfluxLine(measurement, station_name, record, fields) {
-  const time = new Date(record.time).getTime(); // Convert to milliseconds
+function escapeKey(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/([ ,=])/g, "\\$1");
+}
+
+function formatInfluxLine(measurement, environment, record, fields) {
+  const timestamp = /(?:Z|[+-]\d\d:\d\d)$/i.test(record.time)
+    ? record.time
+    : `${record.time}Z`;
+  const time = new Date(timestamp).getTime();
+  if (!Number.isFinite(time)) throw new Error("Invalid record timestamp");
   const tags = {
     ...environment,
     "station_name": environment.station_name.toLowerCase(),
-    "DataloggerOSVersion": null,
-    "Ai1OSVersion": null
   };
   const parts = record.vals.map((val, index) => {
     if (val === "NAN") return "";
-    return `${fields[index]}=${val}`;
+    if (typeof val !== "number" || !Number.isFinite(val) || !fields[index]) {
+      throw new Error("Invalid field value");
+    }
+    return `${escapeKey(fields[index])}=${val}`;
   }).filter(part => part !== "");
-  const tagString = Object.entries(tags).map(([key, value]) => `${key}=${value}`).join(","); 
-  return `${measurement},${tagString} ${parts.join(",")} ${time}`;
+  if (!parts.length) throw new Error("No values in record");
+  const tagString = Object.entries(tags)
+    .filter(([, value]) => value !== null && value !== undefined && value !== "")
+    .map(([key, value]) => `${escapeKey(key)}=${escapeKey(value)}`)
+    .join(",");
+  return `${escapeKey(measurement)},${tagString} ${parts.join(",")} ${time}`;
 }
 
 function parseCRMessage(body) {
@@ -51,16 +62,9 @@ function parseCRMessage(body) {
     const jsonString = body.substring(startIndex + startMarker.length, endIndex).trim();
     const csiData = JSON.parse(jsonString);
     const environment = csiData.head.environment;
-    const station_name = environment.station_name.toLowerCase();
     const measurement = environment.table_name;
     const fields = csiData.head.fields.map(field => field.name);
-    const tags = {
-      "station_name": environment.station_name.toLowerCase(),
-      ...environment,
-      "DataloggerOSVersion": "",
-      "Ai1OSVersion": ""
-    };
-    const lines = csiData.data.map(record => formatInfluxLine(measurement, station_name, record, fields)).join("\n");
+    const lines = csiData.data.map(record => formatInfluxLine(measurement, environment, record, fields)).join("\n");
     return lines;
 }
 
